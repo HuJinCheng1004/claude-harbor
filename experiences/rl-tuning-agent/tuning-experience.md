@@ -37,6 +37,15 @@ Append-only ledger of high-level heuristics that have generalized across tunes �
 17. `reward_norm_jax` — return-scale reward normalization. Big lift on shaped-reward locomotion tasks. Do NOT use on sparse-reward tasks — it eats the signal.
 18. `value_clip_torch` — PPO clipped value loss. Lets you run more epochs / larger minibatches without value collapse.
 
+## Reward weight tuning (skrl_local backend)
+
+26. **Discover terms from `metrics.jsonl`** — keys `reward/<term>/episodic_return_mean` reveal every active term. Check their episodic values before proposing a weight change: a term near 0 despite the policy being "close" signals a weight-scale or gate problem, not a gradient-band problem.
+27. **Reaching/contact term near 0 → raise weight 2–4×.** If `reaching_block` (or equivalent) collapses to 0 while tracking terms dominate, the agent learned to abandon contact after one shove. Raising the reaching weight until it is ~15–25% of the total tracking budget forces sustained contact. Use `reward.<reaching_term>.weight=<new>`.
+28. **Success term at ~0 despite block near goal → raise weight to 1–5.** A near-zero success weight (e.g. 1e-6) is correct when it is logging-only, but if the policy cannot close the last centimetres, adding a real sparse bonus (1–5) gives a clear terminal signal. Use `reward.<success_term>.weight=5.0`. Do NOT raise above ~10 — it can overwhelm the dense terms and cause oscillation.
+29. **Contact-gate std too tight → widen before raising weight.** A `std_gate=0.05` gate (5 cm activation radius) may be too strict during early training when contact is imprecise. Widen to `0.08–0.12` via `reward.<gated_term>.params.std_gate=0.10` BEFORE raising weight — widening alone sometimes unsticks success without touching weights.
+30. **Tune ONE reward param per iteration.** Mixed weight + gate edits in the same iteration make attribution impossible. If both are needed, do the gate first (structural), then the weight (scale).
+31. **Lower init LR (1.5e-4) outperforms skrl default (3e-4) for contact-gated multi-band rewards.** For manager-based arm tasks with a reaching + coarse/mid/fine tracking reward structure, starting at 1.5e-4 avoids early policy collapse on the contact-gated fine-band terms. KLAdaptiveLR still handles decay; the lower init is the critical change.
+
 ## Failure-mode signatures
 
 19. **NaN in actor_loss within 1k steps** — learning_rate too high OR un-clipped grads. First fix: halve LR, enable grad-norm clip.

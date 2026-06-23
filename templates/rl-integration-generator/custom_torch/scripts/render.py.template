@@ -120,6 +120,9 @@ def main(cfg: DictConfig):
             "cri_class": cfg.get("cri_class") or _default_cri_class(algo_name),
             "actor_lr": 3.0e-4, "critic_lr": 3.0e-4,
             "tracker_len": 100, "obs_norm": False,
+            "asymmetric_critic": cfg.get("asymmetric_critic", False),
+            "critic_obs_dim": cfg.get("critic_obs_dim", None),
+            "critic_obs_norm": cfg.get("critic_obs_norm", False),
             "alpha": cfg.get("alpha", None), "alpha_lr": 3.0e-4,
             "no_tgt_actor": True, "nstep": 1,
         })
@@ -163,6 +166,12 @@ def main(cfg: DictConfig):
     state = torch.load(str(ckpt), map_location=cfg.device, weights_only=False)
     if state.get("obs_norm") or "obs_rms" in state:
         OmegaConf.update(cfg, "algo.obs_norm", True, merge=True)
+    if state.get("asymmetric_critic"):
+        OmegaConf.update(cfg, "algo.asymmetric_critic", True, merge=True)
+    if state.get("critic_obs_dim") is not None:
+        OmegaConf.update(cfg, "algo.critic_obs_dim", state["critic_obs_dim"], merge=True)
+    if state.get("critic_obs_norm") or "critic_obs_rms" in state:
+        OmegaConf.update(cfg, "algo.critic_obs_norm", True, merge=True)
     if state.get("value_norm") or "value_rms" in state:
         OmegaConf.update(cfg, "algo.value_norm", True, merge=True)
     agent_cls = _resolve_algo_class(str(cfg.algo.name))
@@ -172,6 +181,9 @@ def main(cfg: DictConfig):
     if "obs_rms" in state and getattr(agent, "obs_rms", None) is not None:
         agent.obs_rms.load_state_dict(state["obs_rms"])
         print("[render] restored obs_rms from checkpoint", flush=True)
+    if "critic_obs_rms" in state and getattr(agent, "critic_obs_rms", None) is not None:
+        agent.critic_obs_rms.load_state_dict(state["critic_obs_rms"])
+        print("[render] restored critic_obs_rms from checkpoint", flush=True)
     if "value_rms" in state and getattr(agent, "value_rms", None) is not None:
         agent.value_rms.load_state_dict(state["value_rms"])
         print("[render] restored value_rms from checkpoint", flush=True)

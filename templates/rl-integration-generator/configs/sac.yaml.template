@@ -32,6 +32,9 @@ target_entropy: auto      # "auto" or a float
 learning_starts: 100
 warm_up: 1000             # custom_torch: random-action steps before training kicks in
 nstep: 1                  # custom_torch: n-step return horizon (1 = TD(0))
+asymmetric_critic: false  # true => actor uses obs, critic uses critic_obs/privileged_obs/states
+critic_obs_dim: null      # set when the env cannot expose critic_observation_space
+critic_obs_norm: false    # separate RMS for critic-only observations
 
 # ---- Policy network ----
 policy: MlpPolicy

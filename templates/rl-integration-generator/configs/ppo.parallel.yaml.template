@@ -70,6 +70,9 @@ actor_lr: ${.learning_rate}
 critic_lr: ${.learning_rate}
 obs_norm: true
 value_norm: true
+asymmetric_critic: false
+critic_obs_dim: null
+critic_obs_norm: false
 handle_timeout: true
 tracker_len: 1000
 reward_scale: 1.0

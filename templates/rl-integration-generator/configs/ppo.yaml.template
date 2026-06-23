@@ -33,6 +33,9 @@ clip_range_vf: null
 ent_coef: 0.0
 vf_coef: 0.5
 max_grad_norm: 0.5
+asymmetric_critic: false   # true => actor uses obs, critic uses critic_obs/privileged_obs/states
+critic_obs_dim: null       # set when the env cannot expose critic_observation_space
+critic_obs_norm: false     # separate RMS for critic-only observations
 
 # ---- Policy network (SB3 reads; custom_torch ignores — uses act_class/cri_class) ----
 policy: MlpPolicy            # use MultiInputPolicy if obs is a Dict

@@ -22,11 +22,12 @@ class AgentPPO(ActorCriticBase):
         else:
             self.value_rms = None
 
-    def get_actions(self, obs):
-        if self.obs_rms is not None:
-            obs = self.obs_rms.normalize(obs)
+    def get_actions(self, obs, critic_obs=None):
+        critic_obs = obs if critic_obs is None else critic_obs
+        obs = self.normalize_actor_obs(obs)
+        critic_obs = self.normalize_critic_obs(critic_obs)
         actions, _, log_prob, _ = self.actor.get_actions_logprob_entropy(obs)
-        value = self.critic(obs)
+        value = self.critic(critic_obs)
         if self.value_rms is not None:
             self.value_rms.update(value)
             value = self.value_rms.unnormalize(value)
@@ -37,6 +38,9 @@ class AgentPPO(ActorCriticBase):
         n = int(self.cfg.num_envs)
         obs_dim = (self.obs_dim,) if isinstance(self.obs_dim, int) else self.obs_dim
         traj_obs = torch.zeros((timesteps, n) + (*obs_dim,), device=self.device)
+        if self.asymmetric_critic:
+            _crit_dim = (self.critic_obs_dim,) if isinstance(self.critic_obs_dim, int) else self.critic_obs_dim
+            traj_critic_obs = torch.zeros((timesteps, n) + (*_crit_dim,), device=self.device)
         traj_actions = torch.zeros((timesteps, n, self.action_dim), device=self.device)
         traj_logprobs = torch.zeros((timesteps, n), device=self.device)
         traj_rewards = torch.zeros((timesteps, n), device=self.device)
@@ -45,14 +49,20 @@ class AgentPPO(ActorCriticBase):
         infos: list = []
 
         ob = self.obs
+        critic_ob = self.critic_obs
         dones = self.dones
         for step in range(timesteps):
             if self.obs_rms is not None:
                 self.obs_rms.update(ob)
+            if self.critic_obs_rms is not None:
+                self.critic_obs_rms.update(critic_ob)
             traj_obs[step] = deepcopy(ob)
+            if self.asymmetric_critic:
+                traj_critic_obs[step] = critic_ob
             traj_dones[step] = dones
-            action, logprob, val = self.get_actions(ob)
+            action, logprob, val = self.get_actions(ob, critic_ob)
             next_ob, reward, done, info = env.step(action)
+            next_critic_ob = self.get_critic_obs(info, next_ob)
             self.update_tracker(reward, done, info)
             traj_actions[step] = action
             traj_logprobs[step] = logprob
@@ -61,6 +71,7 @@ class AgentPPO(ActorCriticBase):
             traj_values[step] = val
             infos.append(info if isinstance(info, dict) else {})
             ob = next_ob
+            critic_ob = next_critic_ob
             dones = done.float() if isinstance(done, torch.Tensor) else torch.as_tensor(done, device=self.device, dtype=torch.float32)
 
         if bool(self.cfg.algo.get("handle_timeout", False)):
@@ -70,17 +81,20 @@ class AgentPPO(ActorCriticBase):
                     break
 
         self.obs = ob
+        self.critic_obs = critic_ob
         self.dones = dones
-        return self._compute_adv(traj_obs, traj_actions, traj_logprobs, traj_rewards,
-                                 traj_dones, traj_values, ob, dones), timesteps * n
+        _traj_co = traj_critic_obs if self.asymmetric_critic else traj_obs
+        return self._compute_adv(traj_obs, _traj_co, traj_actions, traj_logprobs,
+                                 traj_rewards, traj_dones, traj_values, critic_ob,
+                                 dones), timesteps * n
 
-    def _compute_adv(self, obs, actions, logprobs, rewards, dones, values, next_obs, next_done):
+    def _compute_adv(self, obs, critic_obs, actions, logprobs, rewards, dones, values,
+                     next_critic_obs, next_done):
         timesteps = obs.shape[0]
         gamma = float(self.cfg.algo.get("gamma", 0.99))
         gae_lambda = float(self.cfg.algo.get("gae_lambda", 0.95))
         with torch.no_grad():
-            n_obs = self.obs_rms.normalize(next_obs) if self.obs_rms is not None else next_obs
-            next_value = self.critic(n_obs).flatten()
+            next_value = self.critic(self.normalize_critic_obs(next_critic_obs)).flatten()
             if self.value_rms is not None:
                 self.value_rms.update(next_value)
                 next_value = self.value_rms.unnormalize(next_value)
@@ -101,10 +115,10 @@ class AgentPPO(ActorCriticBase):
                 returns = self.value_rms.normalize(returns)
                 self.value_rms.update(values.reshape(-1))
                 values = self.value_rms.normalize(values)
-        return obs, actions, logprobs, advantages, returns, values
+        return obs, critic_obs, actions, logprobs, advantages, returns, values
 
     def update_net(self, data):
-        obs, actions, old_logprobs, advantages, returns, old_values = data
+        obs, critic_obs, actions, old_logprobs, advantages, returns, old_values = data
         bs = int(self.cfg.algo.get("batch_size", 64))
         n_epochs = int(self.cfg.algo.get("n_epochs", 10))
         clip = float(self.cfg.algo.get("clip_range", 0.2))
@@ -112,6 +126,7 @@ class AgentPPO(ActorCriticBase):
         vf_coef = float(self.cfg.algo.get("vf_coef", 0.5))
 
         obs = obs.reshape(-1, *obs.shape[2:])
+        critic_obs = critic_obs.reshape(-1, *critic_obs.shape[2:])
         actions = actions.reshape(-1, actions.shape[-1])
         old_logprobs = old_logprobs.reshape(-1)
         advantages = advantages.reshape(-1)
@@ -126,7 +141,7 @@ class AgentPPO(ActorCriticBase):
             for start in range(0, n, bs):
                 b = idx[start:start + bs]
                 _, _, logprob, entropy = self.actor.logprob_entropy(
-                    self.obs_rms.normalize(obs[b]) if self.obs_rms is not None else obs[b],
+                    self.normalize_actor_obs(obs[b]),
                     actions[b],
                 )
                 log_ratio = logprob - old_logprobs[b]
@@ -135,9 +150,7 @@ class AgentPPO(ActorCriticBase):
                 pg_loss2 = -advantages[b] * torch.clamp(ratio, 1.0 - clip, 1.0 + clip)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                v = self.critic(
-                    self.obs_rms.normalize(obs[b]) if self.obs_rms is not None else obs[b]
-                ).flatten()
+                v = self.critic(self.normalize_critic_obs(critic_obs[b])).flatten()
                 v_loss = 0.5 * ((v - returns[b]) ** 2).mean()
 
                 ent_loss = -entropy.mean()

@@ -22,8 +22,11 @@ def create_buffer(capacity, obs_dim, action_dim, device: str = "cuda"):
 
 
 class ReplayBuffer:
-    def __init__(self, capacity: int, obs_dim, action_dim: int, device: str = "cuda"):
+    def __init__(self, capacity: int, obs_dim, action_dim: int, device: str = "cuda",
+                 critic_obs_dim=None):
         self.obs_dim = (obs_dim,) if isinstance(obs_dim, int) else tuple(obs_dim)
+        self.critic_obs_dim = ((critic_obs_dim,) if isinstance(critic_obs_dim, int)
+                               else tuple(critic_obs_dim) if critic_obs_dim is not None else None)
         self.action_dim = action_dim
         self.device = device
         self.capacity = int(capacity)
@@ -32,11 +35,25 @@ class ReplayBuffer:
         self.cur_capacity = 0
         ret = create_buffer(self.capacity, obs_dim, action_dim, device=device)
         self.buf_obs, self.buf_action, self.buf_next_obs, self.buf_reward, self.buf_done = ret
+        if self.critic_obs_dim is not None:
+            critic_size = (self.capacity, *self.critic_obs_dim)
+            self.buf_critic_obs = torch.empty(critic_size, dtype=torch.float32, device=device)
+            self.buf_next_critic_obs = torch.empty(critic_size, dtype=torch.float32, device=device)
+        else:
+            self.buf_critic_obs = None
+            self.buf_next_critic_obs = None
 
     @torch.no_grad()
     def add_to_buffer(self, trajectory):
-        obs, actions, rewards, next_obs, dones = trajectory
+        if len(trajectory) == 7:
+            obs, critic_obs, actions, rewards, next_obs, next_critic_obs, dones = trajectory
+        else:
+            obs, actions, rewards, next_obs, dones = trajectory
+            critic_obs = next_critic_obs = None
         obs = obs.reshape(-1, *self.obs_dim)
+        if self.critic_obs_dim is not None and critic_obs is not None:
+            critic_obs = critic_obs.reshape(-1, *self.critic_obs_dim)
+            next_critic_obs = next_critic_obs.reshape(-1, *self.critic_obs_dim)
         actions = actions.reshape(-1, self.action_dim)
         rewards = rewards.reshape(-1, 1)
         next_obs = next_obs.reshape(-1, *self.obs_dim)
@@ -52,12 +69,18 @@ class ReplayBuffer:
             self.buf_reward[self.next_p:self.capacity] = rewards[:head]
             self.buf_next_obs[self.next_p:self.capacity] = next_obs[:head]
             self.buf_done[self.next_p:self.capacity] = dones[:head]
+            if self.buf_critic_obs is not None and critic_obs is not None:
+                self.buf_critic_obs[self.next_p:self.capacity] = critic_obs[:head]
+                self.buf_next_critic_obs[self.next_p:self.capacity] = next_critic_obs[:head]
             tail = p - self.capacity
             self.buf_obs[:tail] = obs[head:head + tail]
             self.buf_action[:tail] = actions[head:head + tail]
             self.buf_reward[:tail] = rewards[head:head + tail]
             self.buf_next_obs[:tail] = next_obs[head:head + tail]
             self.buf_done[:tail] = dones[head:head + tail]
+            if self.buf_critic_obs is not None and critic_obs is not None:
+                self.buf_critic_obs[:tail] = critic_obs[head:head + tail]
+                self.buf_next_critic_obs[:tail] = next_critic_obs[head:head + tail]
             p = tail
         else:
             self.buf_obs[self.next_p:p] = obs
@@ -65,6 +88,9 @@ class ReplayBuffer:
             self.buf_reward[self.next_p:p] = rewards
             self.buf_next_obs[self.next_p:p] = next_obs
             self.buf_done[self.next_p:p] = dones
+            if self.buf_critic_obs is not None and critic_obs is not None:
+                self.buf_critic_obs[self.next_p:p] = critic_obs
+                self.buf_next_critic_obs[self.next_p:p] = next_critic_obs
 
         self.next_p = p
         self.cur_capacity = self.capacity if self.if_full else self.next_p
@@ -72,10 +98,21 @@ class ReplayBuffer:
     @torch.no_grad()
     def sample_batch(self, batch_size: int):
         indices = torch.randint(self.cur_capacity, size=(batch_size,), device=self.device)
-        return (
+        batch = (
             self.buf_obs[indices],
             self.buf_action[indices],
             self.buf_reward[indices],
             self.buf_next_obs[indices],
+            self.buf_done[indices].float(),
+        )
+        if self.buf_critic_obs is None:
+            return batch
+        return (
+            self.buf_obs[indices],
+            self.buf_critic_obs[indices],
+            self.buf_action[indices],
+            self.buf_reward[indices],
+            self.buf_next_obs[indices],
+            self.buf_next_critic_obs[indices],
             self.buf_done[indices].float(),
         )

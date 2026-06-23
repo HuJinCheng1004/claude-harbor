@@ -12,28 +12,48 @@ from replay.simple_replay import create_buffer
 
 class NStepReplay:
     def __init__(self, obs_dim, action_dim: int, num_envs: int = 1,
-                 nstep: int = 3, device: str = "cuda", gamma: float = 0.99):
+                 nstep: int = 3, device: str = "cuda", gamma: float = 0.99,
+                 critic_obs_dim=None):
         self.num_envs = num_envs
         self.nstep = nstep
         self.gamma = gamma
+        self.critic_obs_dim = critic_obs_dim
         ret = create_buffer(capacity=(self.num_envs, self.nstep),
                             obs_dim=obs_dim, action_dim=action_dim, device=device)
         (self.nstep_buf_obs, self.nstep_buf_action, self.nstep_buf_next_obs,
          self.nstep_buf_reward, self.nstep_buf_done) = ret
+        if critic_obs_dim is not None:
+            ret = create_buffer(capacity=(self.num_envs, self.nstep),
+                                obs_dim=critic_obs_dim, action_dim=action_dim,
+                                device=device)
+            (self.nstep_buf_critic_obs, _, self.nstep_buf_next_critic_obs,
+             _, _) = ret
+        else:
+            self.nstep_buf_critic_obs = None
+            self.nstep_buf_next_critic_obs = None
         self.nstep_count = 0
         self.gamma_array = torch.tensor(
             [self.gamma ** i for i in range(self.nstep)], device=device
         ).view(-1, 1)
 
     @torch.no_grad()
-    def add_to_buffer(self, obs, actions, rewards, next_obs, dones):
+    def add_to_buffer(self, obs, actions, rewards, next_obs, dones,
+                      critic_obs=None, next_critic_obs=None):
         if self.nstep <= 1:
+            if critic_obs is not None and next_critic_obs is not None:
+                return obs, critic_obs, actions, rewards, next_obs, next_critic_obs, dones
             return obs, actions, rewards, next_obs, dones
 
         obs_list, action_list, reward_list, next_obs_list, done_list = [], [], [], [], []
+        critic_obs_list, next_critic_obs_list = [], []
         for i in range(obs.shape[1]):
             self.nstep_buf_obs = self._fifo(self.nstep_buf_obs, obs[:, i])
             self.nstep_buf_next_obs = self._fifo(self.nstep_buf_next_obs, next_obs[:, i])
+            if critic_obs is not None and next_critic_obs is not None:
+                self.nstep_buf_critic_obs = self._fifo(self.nstep_buf_critic_obs,
+                                                       critic_obs[:, i])
+                self.nstep_buf_next_critic_obs = self._fifo(self.nstep_buf_next_critic_obs,
+                                                            next_critic_obs[:, i])
             self.nstep_buf_done = self._fifo(self.nstep_buf_done, dones[:, i])
             self.nstep_buf_action = self._fifo(self.nstep_buf_action, actions[:, i])
             self.nstep_buf_reward = self._fifo(self.nstep_buf_reward, rewards[:, i])
@@ -49,8 +69,20 @@ class NStepReplay:
             reward_list.append(r)
             next_obs_list.append(no)
             done_list.append(d)
+            if critic_obs is not None and next_critic_obs is not None:
+                _, nco, _ = _compute_nstep_return(self.nstep_buf_next_critic_obs,
+                                                  self.nstep_buf_done,
+                                                  self.nstep_buf_reward,
+                                                  self.gamma_array)
+                critic_obs_list.append(self.nstep_buf_critic_obs[:, 0])
+                next_critic_obs_list.append(nco)
         if not obs_list:
             return None
+        if critic_obs_list:
+            return (torch.cat(obs_list), torch.cat(critic_obs_list),
+                    torch.cat(action_list), torch.cat(reward_list),
+                    torch.cat(next_obs_list), torch.cat(next_critic_obs_list),
+                    torch.cat(done_list))
         return (torch.cat(obs_list), torch.cat(action_list), torch.cat(reward_list),
                 torch.cat(next_obs_list), torch.cat(done_list))
 

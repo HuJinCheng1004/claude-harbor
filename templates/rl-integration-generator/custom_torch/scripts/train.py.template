@@ -114,6 +114,9 @@ def main(cfg: DictConfig):
             "tracker_len": cfg.get("tracker_len", 100),
             "max_grad_norm": cfg.get("max_grad_norm", 0.5),
             "obs_norm": cfg.get("obs_norm", False),
+            "asymmetric_critic": cfg.get("asymmetric_critic", False),
+            "critic_obs_dim": cfg.get("critic_obs_dim", None),
+            "critic_obs_norm": cfg.get("critic_obs_norm", False),
             "value_norm": cfg.get("value_norm", False),
             "reward_scale": cfg.get("reward_scale", 1.0),
             "nstep": cfg.get("nstep", 1),
@@ -200,6 +203,7 @@ def main(cfg: DictConfig):
         memory = ReplayBuffer(
             capacity=int(cfg.algo.memory_size),
             obs_dim=agent.obs_dim, action_dim=agent.action_dim, device=cfg.device,
+            critic_obs_dim=agent.critic_obs_dim if agent.asymmetric_critic else None,
         )
 
     agent.reset_agent()
@@ -239,6 +243,9 @@ def main(cfg: DictConfig):
 
         ckpt = log_dir / "checkpoint.pth"
         extra = {"algo": str(cfg.algo.name), "task": str(task)}
+        if getattr(agent, "asymmetric_critic", False):
+            extra["asymmetric_critic"] = True
+            extra["critic_obs_dim"] = agent.critic_obs_dim
         # Persist obs_rms / value_rms when active — the actor was trained on
         # normalized obs; restoring these stats is required for render/eval to
         # reproduce training-time behavior (without them, inference feeds raw
@@ -246,6 +253,9 @@ def main(cfg: DictConfig):
         if getattr(agent, "obs_rms", None) is not None:
             extra["obs_rms"] = agent.obs_rms.state_dict()
             extra["obs_norm"] = True
+        if getattr(agent, "critic_obs_rms", None) is not None:
+            extra["critic_obs_rms"] = agent.critic_obs_rms.state_dict()
+            extra["critic_obs_norm"] = True
         if getattr(agent, "value_rms", None) is not None:
             extra["value_rms"] = agent.value_rms.state_dict()
             extra["value_norm"] = True

@@ -29,6 +29,53 @@ sys.path.insert(0, str(REPO))
 # -----------------------------------------------------------------------------
 # Per-benchmark single-env factory — auto-detects scripts/_<family>_env.py
 # -----------------------------------------------------------------------------
+def _wrap_asymmetric_dict_obs(env):
+    """Split Dict obs into actor obs plus info["critic_obs"] when keys exist."""
+    import gymnasium as gym
+    from gymnasium.spaces import utils as space_utils
+
+    if not isinstance(env.observation_space, gym.spaces.Dict):
+        return env
+    keys = set(env.observation_space.spaces)
+    actor_key = next((k for k in ("policy", "actor_obs", "obs", "observation") if k in keys), None)
+    critic_key = next((k for k in ("critic_obs", "critic_observations", "privileged_obs",
+                                   "states", "critic") if k in keys), None)
+    if actor_key is None or critic_key is None:
+        return env
+
+    class _AsymmetricDictObs(gym.Wrapper):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self.actor_key = actor_key
+            self.critic_key = critic_key
+            self.observation_space = space_utils.flatten_space(inner.observation_space[actor_key])
+            self.critic_observation_space = space_utils.flatten_space(inner.observation_space[critic_key])
+
+        def _split(self, obs, info):
+            info = dict(info or {})
+            info["critic_obs"] = space_utils.flatten(
+                self.env.observation_space[self.critic_key], obs[self.critic_key]
+            )
+            return space_utils.flatten(self.env.observation_space[self.actor_key],
+                                       obs[self.actor_key]), info
+
+        def reset(self, **kwargs):
+            obs, info = self.env.reset(**kwargs)
+            return self._split(obs, info)
+
+        def step(self, action):
+            out = self.env.step(action)
+            if len(out) == 5:
+                obs, reward, term, trunc, info = out
+                actor_obs, info = self._split(obs, info)
+                return actor_obs, reward, term, trunc, info
+            obs, reward, done, info = out
+            actor_obs, info = self._split(obs, info)
+            return actor_obs, reward, done, info
+
+    return _AsymmetricDictObs(env)
+
+
 def _make_single_env(task_id: str, render_mode=None, seed: int = 0):
     import gymnasium as gym
     env = None
@@ -65,6 +112,7 @@ def _make_single_env(task_id: str, render_mode=None, seed: int = 0):
             break
     if env is None:
         env = gym.make(task_id, render_mode=render_mode)
+    env = _wrap_asymmetric_dict_obs(env)
     # The custom_torch algorithms (PPO/SAC/TD3 with MLP policies) require a
     # Box observation space. Wrap Dict / Tuple observations with FlattenObservation.
     if isinstance(env.observation_space, (gym.spaces.Dict, gym.spaces.Tuple)):
@@ -95,6 +143,11 @@ class GymVecEnvWrapper:
         self._act_shape = tuple(single_act.shape)
         self.observation_space = type("_Spc", (), {"shape": self._obs_shape})()
         self.action_space = type("_Spc", (), {"shape": self._act_shape})()
+        critic_space = getattr(vec_env, "single_critic_observation_space", None)
+        if critic_space is None and getattr(vec_env, "envs", None):
+            critic_space = getattr(vec_env.envs[0], "critic_observation_space", None)
+        if critic_space is not None:
+            self.critic_observation_space = type("_Spc", (), {"shape": tuple(critic_space.shape)})()
         self.max_episode_length = episode_len
 
     def _to_torch(self, x):
@@ -198,6 +251,7 @@ def create_render_env(cfg):
         num_envs = 1
         single_observation_space = env.observation_space
         single_action_space = env.action_space
+        single_critic_observation_space = getattr(env, "critic_observation_space", None)
 
         def reset(self, **kw):
             o = env.reset(**kw)

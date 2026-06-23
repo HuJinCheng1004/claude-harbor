@@ -31,13 +31,68 @@ Read the running-best `metrics.jsonl` ONCE and propose ONE candidate per iterati
 
 | Symptom (from log) | Edit |
 |---|---|
-| train_loss / actor_loss spike or NaN | halve `learning_rate` OR double `batch_size` |
-| eval return stuck low (≤ baseline ± 5%) | double `n_epochs` (PPO) / `gradient_steps` (SAC/TD3) |
-| value_loss climbs unbounded (PPO) | enable `value_clip_torch` (else halve LR) |
-| policy entropy < 0.01 in first 10% (PPO) | 2× `entropy_coef` |
+| train_loss / actor_loss spike or NaN | halve `agent.learning_rate` OR double `agent.mini_batches` |
+| eval return stuck low (≤ baseline ± 5%) | double `agent.learning_epochs` (PPO) / `gradient_steps` (SAC/TD3) |
+| value_loss climbs unbounded (PPO) | enable `value_clip_torch` (else halve `agent.learning_rate`) |
+| policy entropy < 0.01 in first 10% (PPO) | 2× `agent.entropy_loss_scale` |
 | eval return still rising at end | constraint #2: bump `total_timesteps` 1.5–2× and re-run BEFORE counting iter |
+| reaching/contact reward near 0 (agent abandons object) | raise `reward.<reaching_term>.weight` 2–4× |
+| success_rate plateaued with block near goal | raise `reward.<success_term>.weight` from near-zero to 1–5 |
 
 Write candidate as `iter_<NNN>/overrides.yaml` (diff vs running best). Use Hydra overrides on `train.py`; do NOT mutate the suite yaml.
+
+### CLI override format (skrl_local backend — applies to ALL tasks)
+
+The `skrl_local` train shim (`harbor/scripts/rl/skrl_local/train.py`) accepts two families of deep-path overrides in addition to the four harbor-reserved keys (`task`, `seed`, `num_envs`, `total_timesteps`). Pass them as bare `key=value` tokens on the `train.py` CLI; they appear verbatim in `run.sh` and in `overrides.yaml` under `overrides:`.
+
+**PPO hyperparameters** — prefix `agent.` (maps into the `agent:` block of the task's `skrl_ppo_cfg.yaml`):
+
+| CLI key | skrl field | default |
+|---|---|---|
+| `agent.learning_rate=3e-4` | learning_rate | 3e-4 |
+| `agent.learning_epochs=5` | learning_epochs | 5 |
+| `agent.mini_batches=4` | mini_batches | 4 |
+| `agent.entropy_loss_scale=0.005` | entropy_loss_scale | 0.005 |
+| `agent.ratio_clip=0.2` | ratio_clip (PPO clip ε) | 0.2 |
+| `agent.grad_norm_clip=1.0` | grad_norm_clip | 1.0 |
+| `agent.lambda=0.95` | lambda (GAE) | 0.95 |
+| `agent.discount_factor=0.99` | discount_factor | 0.99 |
+| `agent.rollouts=24` | rollouts (steps/env/update) | 24 |
+| `models.policy.initial_log_std=-0.69` | initial log std | ln(0.5) |
+
+For the full key list of a specific task, read `<algorithm_source.package>/tasks/<task_lower>/agents/skrl_ppo_cfg.yaml` (package path from `rl-suite-spec.json:algorithm_source.package`).
+
+**Reward weights and params** — prefix `reward.` (writes `env_cfg.rewards.<term>` before `gym.make`, so the `RewardManager` picks them up at env creation):
+
+| CLI key | Effect |
+|---|---|
+| `reward.<term>.weight=X` | Override weight for reward term `<term>` |
+| `reward.<term>.params.<p>=X` | Override param `<p>` of reward term `<term>` (e.g. `std`, `std_gate`, `threshold`) |
+
+**Discover available reward term names** from the running-best `metrics.jsonl`: keys with the form `reward/<term>/episodic_return_mean` — strip the `reward/` prefix and `/episodic_return_mean` suffix to get `<term>`.
+
+**Example `run.sh` with mixed overrides:**
+```bash
+exec .venv/bin/python harbor/scripts/rl/skrl_local/train.py \
+    --config-name=ppo.parallel \
+    task=<t> seed=<s> num_envs=<n> total_timesteps=<T> \
+    wandb=<proj> wandb_run_name=<slug> \
+    agent.learning_rate=1e-4 agent.learning_epochs=8 \
+    reward.reaching_block.weight=8.0 reward.success.weight=5.0
+```
+
+**Example `overrides.yaml` with mixed overrides:**
+```yaml
+overrides:
+  task: <t>
+  seed: <s>
+  num_envs: <n>
+  total_timesteps: <T>
+  agent.learning_rate: 1e-4
+  agent.learning_epochs: 8
+  reward.reaching_block.weight: 8.0
+  reward.success.weight: 5.0
+```
 
 ### Phase 3 — Finalize (runs INSIDE the score that triggered stop)
 

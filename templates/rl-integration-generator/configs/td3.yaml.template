@@ -34,6 +34,9 @@ learning_starts: 100
 update_times: 1
 warm_up: 1000
 nstep: 1
+asymmetric_critic: false  # true => actor uses obs, critic uses critic_obs/privileged_obs/states
+critic_obs_dim: null      # set when the env cannot expose critic_observation_space
+critic_obs_norm: false    # separate RMS for critic-only observations
 
 # ---- Policy network ----
 policy: MlpPolicy

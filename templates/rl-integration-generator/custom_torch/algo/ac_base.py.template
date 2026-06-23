@@ -26,14 +26,23 @@ class ActorCriticBase:
     env: Any
     cfg: DictConfig
     obs_dim: int = None
+    critic_obs_dim: int = None
     action_dim: int = None
 
     def __post_init__(self):
         self.device = torch.device(self.cfg.device)
         self.obs = None
+        self.critic_obs = None
         if self.obs_dim is None:
             shape = self.env.observation_space.shape
             self.obs_dim = shape if len(shape) > 1 else int(shape[0])
+        if self.critic_obs_dim is None:
+            self.critic_obs_dim = self._infer_critic_obs_dim()
+        self.asymmetric_critic = (
+            bool(self.cfg.algo.get("asymmetric_critic", False))
+            or self._env_has_critic_obs_space()
+            or self.critic_obs_dim != self.obs_dim
+        )
         if self.action_dim is None:
             self.action_dim = int(self.env.action_space.shape[-1])
 
@@ -42,7 +51,7 @@ class ActorCriticBase:
         cri_cls = load_class_from_path(self.cfg.algo.cri_class,
                                        model_name_to_path[self.cfg.algo.cri_class])
         self.actor = act_cls(self.obs_dim, self.action_dim).to(self.device)
-        self.critic = cri_cls(self.obs_dim, self.action_dim).to(self.device)
+        self.critic = cri_cls(self.critic_obs_dim, self.action_dim).to(self.device)
 
         self.actor_optimizer = torch.optim.AdamW(
             self.actor.parameters(), lr=float(self.cfg.algo.actor_lr))
@@ -61,18 +70,77 @@ class ActorCriticBase:
             self.obs_rms = RunningMeanStd(shape=self.obs_dim, device=self.device)
         else:
             self.obs_rms = None
+        if bool(self.cfg.algo.get("critic_obs_norm", False)):
+            self.critic_obs_rms = RunningMeanStd(shape=self.critic_obs_dim, device=self.device)
+        else:
+            self.critic_obs_rms = None
 
     def reset_agent(self):
         out = self.env.reset()
         if isinstance(out, tuple):
             self.obs, _extras = out[0], out[1] if len(out) > 1 else {}
         else:
-            self.obs = out
+            self.obs, _extras = out, {}
+        self.critic_obs = self.get_critic_obs(_extras, self.obs)
         n = int(self.cfg.num_envs)
         self.dones = torch.zeros(n, device=self.device)
         self.current_returns = torch.zeros(n, dtype=torch.float32, device=self.device)
         self.current_lengths = torch.zeros(n, dtype=torch.float32, device=self.device)
         return self.obs
+
+    def _infer_critic_obs_dim(self):
+        cfg_dim = self.cfg.algo.get("critic_obs_dim", None)
+        if cfg_dim is not None:
+            return int(cfg_dim) if isinstance(cfg_dim, (int, float, str)) else tuple(cfg_dim)
+        for attr in ("critic_observation_space", "state_space"):
+            space = getattr(self.env, attr, None)
+            shape = getattr(space, "shape", None)
+            if shape is not None:
+                return shape if len(shape) > 1 else int(shape[0])
+        return self.obs_dim
+
+    def _env_has_critic_obs_space(self) -> bool:
+        return any(getattr(self.env, attr, None) is not None
+                   for attr in ("critic_observation_space", "state_space"))
+
+    def get_critic_obs(self, info=None, fallback_obs=None):
+        """Return critic-only observations when the env exposes them; otherwise obs.
+
+        Supported sources, in priority order:
+          - info["critic_obs" | "critic_observations" | "privileged_obs" | "states"]
+          - env.get_critic_obs()
+          - env.critic_obs / env.privileged_obs / env.states
+        """
+        if not self.asymmetric_critic:
+            return fallback_obs
+        if isinstance(info, dict):
+            for key in ("critic_obs", "critic_observations", "privileged_obs", "states"):
+                if key in info and not key.startswith("_"):
+                    return self._as_tensor(info[key])
+        for name in ("get_critic_obs", "get_privileged_obs", "get_states"):
+            fn = getattr(self.env, name, None)
+            if callable(fn):
+                return self._as_tensor(fn())
+        for name in ("critic_obs", "privileged_obs", "states"):
+            value = getattr(self.env, name, None)
+            if value is not None:
+                return self._as_tensor(value)
+        return fallback_obs
+
+    def _as_tensor(self, value):
+        if isinstance(value, torch.Tensor):
+            return value.to(self.device).float()
+        return torch.as_tensor(value, dtype=torch.float32, device=self.device)
+
+    def normalize_actor_obs(self, obs):
+        return self.obs_rms.normalize(obs) if self.obs_rms is not None else obs
+
+    def normalize_critic_obs(self, critic_obs):
+        if self.critic_obs_rms is not None:
+            return self.critic_obs_rms.normalize(critic_obs)
+        if self.critic_obs_dim == self.obs_dim and self.obs_rms is not None:
+            return self.obs_rms.normalize(critic_obs)
+        return critic_obs
 
     def update_tracker(self, reward, done, info):
         # reward / done expected as torch tensors (env_wrapper bridges numpy → torch).
